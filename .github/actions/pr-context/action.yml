@@ -31,6 +31,35 @@ inputs:
     description: Prefix for the index + HF model cache key (allows multiple repos in one runner).
     required: false
     default: knowstack
+  use-walk:
+    description: >
+      If "true", pipe the context bundle through `walk scrub` and
+      `walk analyze` (https://github.com/mrwalker511/walk) before rendering
+      the comment, and show walk's real tokenizer/cost/secret-scan numbers
+      alongside KnowStack's own estimate. Requires `walk` to already be on
+      PATH on the runner (this action does not install it). Off by default
+      so callers without walk see no change in behavior.
+    required: false
+    default: "false"
+  tokenreview-url:
+    description: >
+      Base URL of a reachable TokenReview instance (https://github.com/mrwalker511/TokenReview).
+      When set (and use-walk is "true"), the walk-scrubbed context bundle is
+      also recorded there as a retrospective "prompt debt" analysis. Empty
+      (the default) disables this step entirely — TokenReview is a local,
+      single-user app by default and most CI runners can't reach one running
+      on a developer's machine, so this is opt-in only for setups where a
+      TokenReview instance is actually reachable from the runner (e.g. a
+      self-hosted runner, or a deployed instance).
+    required: false
+    default: ""
+  tokenreview-write-token:
+    description: >
+      Value for the `X-TokenReview-Write-Token` header, matching the target
+      TokenReview instance's `TOKENREVIEW_WRITE_TOKEN` env var. Required
+      when tokenreview-url is set. Pass a repo/org secret, never a literal.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -105,11 +134,45 @@ runs:
         fi
         exit 0
 
+    - name: Pipe context through walk
+      if: inputs.use-walk == 'true'
+      shell: bash {0}
+      env:
+        PR_NUMBER: ${{ github.event.number }}
+      run: |
+        if ! command -v walk >/dev/null 2>&1; then
+          echo "use-walk is true but 'walk' is not on PATH — skipping (a prior step must install it)"
+          exit 0
+        fi
+
+        python3 -c "import json; b=json.load(open('/tmp/bundle.json')); open('/tmp/context.txt','w').write(b.get('context_text') or '')"
+
+        if [ ! -s /tmp/context.txt ]; then
+          echo "No context_text to pipe through walk — skipping"
+          exit 0
+        fi
+
+        walk scrub --json < /tmp/context.txt > /tmp/scrub.json
+        python3 -c "import json; open('/tmp/context.scrubbed.txt','w').write(json.load(open('/tmp/scrub.json')).get('clean') or '')"
+        walk analyze --tag "pr-${PR_NUMBER}" --json < /tmp/context.scrubbed.txt > /tmp/analyze.json
+        rc=$?
+        echo "walk analyze exit=$rc"
+        if [ -s /tmp/analyze.json ]; then
+          python3 "${{ github.action_path }}/merge_walk_report.py" \
+            /tmp/scrub.json /tmp/analyze.json /tmp/walk.json
+        fi
+        exit 0
+
     - name: Render comment body
       shell: bash
       run: |
-        python "${{ github.action_path }}/format_comment.py" \
-          /tmp/bundle.json > /tmp/comment.md
+        if [ -s /tmp/walk.json ]; then
+          python "${{ github.action_path }}/format_comment.py" \
+            /tmp/bundle.json /tmp/walk.json > /tmp/comment.md
+        else
+          python "${{ github.action_path }}/format_comment.py" \
+            /tmp/bundle.json > /tmp/comment.md
+        fi
 
     - name: Upsert PR comment
       uses: actions/github-script@v7
@@ -138,3 +201,24 @@ runs:
             });
             core.info(`Created comment ${data.id}`);
           }
+
+    - name: Feed context into TokenReview
+      if: inputs.use-walk == 'true' && inputs.tokenreview-url != ''
+      shell: bash {0}
+      env:
+        TOKENREVIEW_URL: ${{ inputs.tokenreview-url }}
+        TOKENREVIEW_WRITE_TOKEN: ${{ inputs.tokenreview-write-token }}
+        PR_NUMBER: ${{ github.event.number }}
+      run: |
+        if [ ! -s /tmp/context.scrubbed.txt ]; then
+          echo "No walk-scrubbed context available — skipping TokenReview feed"
+          exit 0
+        fi
+        session_id=""
+        if [ -s /tmp/analyze.json ]; then
+          session_id=$(python3 -c "import json; print(json.load(open('/tmp/analyze.json')).get('session_id') or '')")
+        fi
+        python3 "${{ github.action_path }}/feed_tokenreview.py" \
+          "$TOKENREVIEW_URL" "$TOKENREVIEW_WRITE_TOKEN" \
+          /tmp/context.scrubbed.txt "pr-${PR_NUMBER}-context.md" "$session_id"
+        exit 0

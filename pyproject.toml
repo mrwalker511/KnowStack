@@ -41,6 +41,11 @@ dependencies = [
     "gitpython>=3.1.40,<4.0",
     "networkx>=3.4,<4.0",
     "httpx>=0.28.0,<1.0",
+    # Transitive via sentence-transformers/chromadb/scikit-learn, pinned
+    # explicitly: numpy>=2.5 ships type-stub syntax (PEP 695 `type` statements)
+    # that mypy rejects under our python_version=3.11 target even when the
+    # interpreter running mypy is newer.
+    "numpy<2.5",
 ]
 
 [project.optional-dependencies]
