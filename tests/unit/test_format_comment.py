@@ -7,6 +7,7 @@ the standard pytest tree.
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 _FORMATTER_PATH = (
@@ -101,3 +102,92 @@ def test_render_marker_present_and_is_first_line():
     fmt = _load()
     out = fmt._render(_bundle())
     assert out.splitlines()[0] == fmt.MARKER
+
+
+def test_render_omits_walk_line_when_no_report():
+    fmt = _load()
+    out = fmt._render(_bundle())
+    assert "walk-verified" not in out
+
+
+def test_render_includes_walk_verified_tokens_and_cost():
+    fmt = _load()
+    walk = {
+        "session_id": "abc-123",
+        "token_count": 612,
+        "total_cost_usd": 0.00183,
+        "has_secrets": False,
+        "warnings": [],
+    }
+    out = fmt._render(_bundle(), walk)
+    assert "**walk-verified:** 612 tokens" in out
+    assert "$0.0018" in out
+
+
+def test_render_flags_secrets_from_walk_report():
+    fmt = _load()
+    walk = {
+        "token_count": 100,
+        "has_secrets": True,
+        "secret_findings_count": 2,
+        "warnings": [{"Code": "SECRET"}],
+    }
+    out = fmt._render(_bundle(), walk)
+    assert "2 secret(s) found and redacted" in out
+    assert "walk scrub" in out
+
+
+def test_render_shows_warning_count_without_secrets():
+    fmt = _load()
+    walk = {"token_count": 100, "has_secrets": False, "warnings": [{"Code": "LONG_LINE"}]}
+    out = fmt._render(_bundle(), walk)
+    assert "1 warning(s)" in out
+
+
+def test_render_uses_walk_scrubbed_text_not_raw_context():
+    fmt = _load()
+    bundle = _bundle(context_text="AWS key: AKIAIOSFODNN7EXAMPLE\nsafe line")
+    walk = {
+        "token_count": 10,
+        "has_secrets": True,
+        "secret_findings_count": 1,
+        "clean_context": "AWS key: [REDACTED:AWS_KEY]\nsafe line",
+    }
+    out = fmt._render(bundle, walk)
+    assert "AKIAIOSFODNN7EXAMPLE" not in out
+    assert "[REDACTED:AWS_KEY]" in out
+
+
+def test_render_falls_back_to_raw_context_when_walk_absent():
+    fmt = _load()
+    bundle = _bundle(context_text="plain text, no walk run")
+    out = fmt._render(bundle)
+    assert "plain text, no walk run" in out
+
+
+def test_render_ignores_malformed_walk_report():
+    fmt = _load()
+    # Missing token_count entirely — treated as "nothing to show".
+    out = fmt._render(_bundle(), {"has_secrets": True})
+    assert "walk-verified" not in out
+
+
+def test_main_reads_optional_walk_report_arg(tmp_path):
+    fmt = _load()
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps(_bundle()))
+    walk_path = tmp_path / "walk.json"
+    walk_path.write_text(json.dumps({"token_count": 42, "has_secrets": False}))
+
+    report = fmt._read_walk_report(["format_comment.py", str(bundle_path), str(walk_path)])
+    assert report == {"token_count": 42, "has_secrets": False}
+
+
+def test_main_walk_report_arg_missing_is_none():
+    fmt = _load()
+    assert fmt._read_walk_report(["format_comment.py", "bundle.json"]) is None
+
+
+def test_main_walk_report_unreadable_path_is_none():
+    fmt = _load()
+    assert fmt._read_walk_report(["format_comment.py", "bundle.json", "/nonexistent/walk.json"]) is None

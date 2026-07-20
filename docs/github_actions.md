@@ -74,6 +74,65 @@ Inputs on the composite action:
 | `knowstack-spec` | `knowstack` | What to `pip install` (see table above). |
 | `python-version` | `3.11` | Interpreter the action sets up. |
 | `cache-key-prefix` | `knowstack` | Lets you partition caches if you run the action in multiple repos that share a runner. |
+| `use-walk` | `"false"` | Pipe the context bundle through [`walk`](https://github.com/mrwalker511/walk) `scrub`/`analyze` before rendering — see below. |
+| `tokenreview-url` | `""` | Base URL of a reachable [TokenReview](https://github.com/mrwalker511/TokenReview) instance to also record the (scrubbed) context as history — see below. Requires `use-walk: "true"`. |
+| `tokenreview-write-token` | `""` | Write-auth token for the TokenReview instance above. |
+
+## Integrating with walk and TokenReview
+
+KnowStack's own token budgeting is a deliberately conservative char-based
+estimate (see "What savings means" below) and it has no secret-scanning of
+its own. [`walk`](https://github.com/mrwalker511/walk) has both: a real
+tokenizer/cost model and a secret/PII scrubber. Setting `use-walk: "true"`
+pipes the assembled context bundle through `walk scrub` and `walk analyze`
+(both must already be on `PATH` on the runner — this action does not
+install `walk`) before the comment is rendered:
+
+```yaml
+      - uses: mrwalker511/KnowStack/.github/actions/pr-context@main
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          use-walk: "true"
+```
+
+When enabled, the comment gains a `walk-verified` line with walk's real
+token count and estimated cost, and — critically — if `walk scrub` finds
+and redacts anything, the **rendered "LLM-ready context" block itself uses
+the scrubbed text**, not KnowStack's original. Off by default, so callers
+without `walk` installed see no change.
+
+### Feeding context into TokenReview
+
+Setting `tokenreview-url` (in addition to `use-walk: "true"`) also POSTs
+the walk-scrubbed context bundle to a running
+[TokenReview](https://github.com/mrwalker511/TokenReview) instance as a
+retrospective "prompt debt" history entry (`source: "pr-context"`,
+correlated to the walk session via `walkSessionId`). This is **off by
+default and not enabled in this repo's own workflow** — TokenReview is a
+local, single-user app, and most hosted GitHub Actions runners can't reach
+`localhost` on a developer's machine. Only set `tokenreview-url` if you've
+deployed TokenReview somewhere the runner can actually reach it (or you're
+using a self-hosted runner co-located with it), and set
+`tokenreview-write-token` to match that instance's
+`TOKENREVIEW_WRITE_TOKEN` environment variable.
+
+```yaml
+      - uses: mrwalker511/KnowStack/.github/actions/pr-context@main
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          use-walk: "true"
+          tokenreview-url: ${{ vars.TOKENREVIEW_URL }}
+          tokenreview-write-token: ${{ secrets.TOKENREVIEW_WRITE_TOKEN }}
+```
+
+This step is advisory like the rest of the action: a failed or unreachable
+TokenReview instance is logged and skipped, never fails the job.
+
+### Running the same pipeline locally
+
+```bash
+knowstack pr-context --diff pr.diff --repo . | walk scrub | walk analyze --tag local-review --json
+```
 
 ## How indexing is cached
 
